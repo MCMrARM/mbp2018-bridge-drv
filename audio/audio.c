@@ -5,6 +5,7 @@
 #include <sound/core.h>
 #include <sound/initval.h>
 #include <sound/pcm.h>
+#include <sound/jack.h>
 #include "audio.h"
 #include "pcm.h"
 
@@ -33,6 +34,7 @@ static int aaudio_probe(struct pci_dev *dev, const struct pci_device_id *id)
         status = -ENODEV;
         goto fail;
     }
+    pci_set_master(dev);
 
     aaudio = kzalloc(sizeof(struct aaudio_device), GFP_KERNEL);
     if (!aaudio) {
@@ -88,11 +90,12 @@ static int aaudio_probe(struct pci_dev *dev, const struct pci_device_id *id)
         dev_err(&dev->dev, "aaudio: Failed to create ALSA card\n");
         goto fail;
     }
-    strcpy(aaudio->card->driver, "Apple Audio");
+    strcpy(aaudio->card->driver, "AppleT2");
     strcpy(aaudio->card->shortname, "Apple T2 Audio");
     strcpy(aaudio->card->longname, "Apple T2 Audio");
     strcpy(aaudio->card->mixername, "Apple T2 Audio");
-    aaudio->next_alsa_id = 0;
+    /* Dynamic alsa ids start at 100 */
+    aaudio->next_alsa_id = 100;
 
     if (aaudio_init_cmd(aaudio)) {
         dev_err(&dev->dev, "aaudio: Failed to initialize over BCE\n");
@@ -101,6 +104,10 @@ static int aaudio_probe(struct pci_dev *dev, const struct pci_device_id *id)
     if (aaudio_init_bs(aaudio)) {
         dev_err(&dev->dev, "aaudio: Failed to initialize BufferStruct\n");
         goto fail_snd;
+    }
+    if ((status = aaudio_cmd_set_remote_access(aaudio, AAUDIO_REMOTE_ACCESS_ON))) {
+        dev_err(&dev->dev, "Failed to set remote access\n");
+        return status;
     }
 
     if (snd_card_register(aaudio->card)) {
@@ -210,15 +217,11 @@ static int aaudio_init_cmd(struct aaudio_device *a)
         aaudio_init_dev(a, dev_l[dev_i]);
     aaudio_reply_free(&buf);
 
-    if ((status = aaudio_cmd_set_remote_access(a, AAUDIO_REMOTE_ACCESS_ON))) {
-        dev_err(a->dev, "Failed to set remote access\n");
-        return status;
-    }
-
     return 0;
 }
 
 static void aaudio_init_stream_info(struct aaudio_subdevice *sdev, struct aaudio_stream *strm);
+static void aaudio_handle_jack_connection_change(struct aaudio_subdevice *sdev);
 
 static void aaudio_init_dev(struct aaudio_device *a, aaudio_device_id_t dev_id)
 {
@@ -240,13 +243,9 @@ static void aaudio_init_dev(struct aaudio_device *a, aaudio_device_id_t dev_id)
     sdev->a = a;
     INIT_LIST_HEAD(&sdev->list);
     sdev->dev_id = dev_id;
+    sdev->buf_id = AAUDIO_BUFFER_ID_NONE;
     strncpy(sdev->uid, uid, uid_len);
     sdev->uid[uid_len + 1] = '\0';
-
-    /* TESTING: Disable devices other than Speaker and Codec Output */
-    if (strcmp(sdev->uid, "Speaker") != 0 && strcmp(sdev->uid, "Codec Output") != 0) {
-        goto fail;
-    }
 
     if (aaudio_cmd_get_primitive_property(a, dev_id, dev_id,
             AAUDIO_PROP(AAUDIO_PROP_SCOPE_INPUT, AAUDIO_PROP_LATENCY, 0), NULL, 0, &sdev->in_latency, sizeof(u32)))
@@ -269,6 +268,7 @@ static void aaudio_init_dev(struct aaudio_device *a, aaudio_device_id_t dev_id)
         sdev->in_streams[i].id = stream_list[i];
         sdev->in_streams[i].buffer_cnt = 0;
         aaudio_init_stream_info(sdev, &sdev->in_streams[i]);
+        sdev->in_streams[i].latency += sdev->in_latency;
     }
 
     if (aaudio_cmd_get_output_stream_list(a, &buf, dev_id, &stream_list, &stream_cnt)) {
@@ -285,10 +285,18 @@ static void aaudio_init_dev(struct aaudio_device *a, aaudio_device_id_t dev_id)
         sdev->out_streams[i].id = stream_list[i];
         sdev->out_streams[i].buffer_cnt = 0;
         aaudio_init_stream_info(sdev, &sdev->out_streams[i]);
+        sdev->out_streams[i].latency += sdev->in_latency;
     }
 
-    if (sdev->is_pcm) {
+    if (sdev->is_pcm)
         aaudio_create_pcm(sdev);
+    /* Headphone Jack status */
+    if (!strcmp(sdev->uid, "Codec Output")) {
+        if (snd_jack_new(a->card, sdev->uid, SND_JACK_HEADPHONE, &sdev->jack, true, false))
+            dev_warn(a->dev, "Failed to create an attached jack for %s\n", sdev->uid);
+        aaudio_cmd_property_listener(a, sdev->dev_id, sdev->dev_id,
+                AAUDIO_PROP(AAUDIO_PROP_SCOPE_OUTPUT, AAUDIO_PROP_JACK_PLUGGED, 0));
+        aaudio_handle_jack_connection_change(sdev);
     }
 
     aaudio_reply_free(&buf);
@@ -303,8 +311,6 @@ fail:
 
 static void aaudio_init_stream_info(struct aaudio_subdevice *sdev, struct aaudio_stream *strm)
 {
-    spin_lock_init(&strm->start_io_sl);
-    init_completion(&strm->start_io_compl);
     if (aaudio_cmd_get_primitive_property(sdev->a, sdev->dev_id, strm->id,
             AAUDIO_PROP(AAUDIO_PROP_SCOPE_GLOBAL, AAUDIO_PROP_PHYS_FORMAT, 0), NULL, 0,
             &strm->desc, sizeof(strm->desc)))
@@ -356,6 +362,8 @@ static struct aaudio_subdevice *aaudio_find_dev_by_uid(struct aaudio_device *a, 
 
 static void aaudio_init_bs_stream(struct aaudio_device *a, struct aaudio_stream *strm,
         struct aaudio_buffer_struct_stream *bs_strm);
+static void aaudio_init_bs_stream_host(struct aaudio_device *a, struct aaudio_stream *strm,
+        struct aaudio_buffer_struct_stream *bs_strm);
 
 static int aaudio_init_bs(struct aaudio_device *a)
 {
@@ -392,17 +400,35 @@ static int aaudio_init_bs(struct aaudio_device *a)
             continue;
         }
         sdev->buf_id = (u8) i;
-        for (j = 0; j < dev->num_input_streams; j++) {
-            dev_info(a->dev, "aaudio: Device %i Stream %i: Input; Buffer Count = %i\n", i, j,
-                     dev->input_streams[j].num_buffers);
-            if (j < sdev->in_stream_cnt)
-                aaudio_init_bs_stream(a, &sdev->in_streams[j], &dev->input_streams[j]);
-        }
+        dev->num_input_streams = 0;
         for (j = 0; j < dev->num_output_streams; j++) {
             dev_info(a->dev, "aaudio: Device %i Stream %i: Output; Buffer Count = %i\n", i, j,
                      dev->output_streams[j].num_buffers);
             if (j < sdev->out_stream_cnt)
                 aaudio_init_bs_stream(a, &sdev->out_streams[j], &dev->output_streams[j]);
+        }
+    }
+
+    list_for_each_entry(sdev, &a->subdevice_list, list) {
+        if (sdev->buf_id != AAUDIO_BUFFER_ID_NONE)
+            continue;
+        sdev->buf_id = i;
+        dev_info(a->dev, "aaudio: Created device %i %s\n", i, sdev->uid);
+        strcpy(a->bs->devices[i].name, sdev->uid);
+        a->bs->devices[i].num_input_streams = 0;
+        a->bs->devices[i].num_output_streams = 0;
+        a->bs->num_devices = ++i;
+    }
+    list_for_each_entry(sdev, &a->subdevice_list, list) {
+        if (sdev->in_stream_cnt == 1) {
+            dev_info(a->dev, "aaudio: Device %i Host Stream; Input\n", sdev->buf_id);
+            aaudio_init_bs_stream_host(a, &sdev->in_streams[0], &a->bs->devices[sdev->buf_id].input_streams[0]);
+            a->bs->devices[sdev->buf_id].num_input_streams = 1;
+            wmb();
+
+            if (aaudio_cmd_set_input_stream_address_ranges(a, sdev->dev_id)) {
+                dev_err(a->dev, "aaudio: Failed to set input stream address ranges\n");
+            }
         }
     }
 
@@ -419,6 +445,8 @@ static void aaudio_init_bs_stream(struct aaudio_device *a, struct aaudio_stream 
                 AAUDIO_DEIVCE_MAX_BUFFER_COUNT);
         strm->buffer_cnt = AAUDIO_DEIVCE_MAX_BUFFER_COUNT;
     }
+    if (!strm->buffer_cnt)
+        return;
     strm->buffers = kmalloc_array(strm->buffer_cnt, sizeof(struct aaudio_dma_buf), GFP_KERNEL);
     if (!strm->buffers) {
         dev_err(a->dev, "Buffer list allocation failed\n");
@@ -438,6 +466,43 @@ static void aaudio_init_bs_stream(struct aaudio_device *a, struct aaudio_stream 
         }
     }
 }
+
+static void aaudio_init_bs_stream_host(struct aaudio_device *a, struct aaudio_stream *strm,
+        struct aaudio_buffer_struct_stream *bs_strm)
+{
+    size_t size;
+    dma_addr_t dma_addr;
+    void *dma_ptr;
+    size = strm->desc.bytes_per_packet * 16640;
+    dma_ptr = dma_alloc_coherent(&a->pci->dev, size, &dma_addr, GFP_KERNEL);
+    if (!dma_ptr) {
+        dev_err(a->dev, "dma_alloc_coherent failed\n");
+        return;
+    }
+    bs_strm->buffers[0].address = dma_addr;
+    bs_strm->buffers[0].size = size;
+    bs_strm->num_buffers = 1;
+
+    memset(dma_ptr, 0, size);
+
+    strm->buffer_cnt = 1;
+    strm->buffers = kmalloc_array(strm->buffer_cnt, sizeof(struct aaudio_dma_buf), GFP_KERNEL);
+    if (!strm->buffers) {
+        dev_err(a->dev, "Buffer list allocation failed\n");
+        return;
+    }
+    strm->buffers[0].dma_addr = dma_addr;
+    strm->buffers[0].ptr = dma_ptr;
+    strm->buffers[0].size = size;
+
+    strm->alsa_hw_desc = kmalloc(sizeof(struct snd_pcm_hardware), GFP_KERNEL);
+    if (aaudio_create_hw_info(&strm->desc, strm->alsa_hw_desc, strm->buffers[0].size)) {
+        kfree(strm->alsa_hw_desc);
+        strm->alsa_hw_desc = NULL;
+    }
+}
+
+static void aaudio_handle_prop_change(struct aaudio_device *a, struct aaudio_msg *msg);
 
 void aaudio_handle_notification(struct aaudio_device *a, struct aaudio_msg *msg)
 {
@@ -459,10 +524,69 @@ void aaudio_handle_notification(struct aaudio_device *a, struct aaudio_msg *msg)
             dev_info(a->dev, "Received alive notification from remote\n");
             complete_all(&a->remote_alive);
             break;
+        case AAUDIO_MSG_PROPERTY_CHANGED:
+            aaudio_handle_prop_change(a, msg);
+            break;
         default:
             dev_info(a->dev, "Unhandled notification %i", base.msg);
             break;
     }
+}
+
+struct aaudio_prop_change_work_struct {
+    struct work_struct ws;
+    struct aaudio_device *a;
+    aaudio_device_id_t dev;
+    aaudio_object_id_t obj;
+    struct aaudio_prop_addr prop;
+};
+
+static void aaudio_handle_jack_connection_change(struct aaudio_subdevice *sdev)
+{
+    u32 plugged;
+    if (!sdev->jack)
+        return;
+    /* NOTE: Apple made the plug status scoped to the input and output streams. This makes no sense for us, so I just
+     * always pick the OUTPUT status. */
+    if (aaudio_cmd_get_primitive_property(sdev->a, sdev->dev_id, sdev->dev_id,
+            AAUDIO_PROP(AAUDIO_PROP_SCOPE_OUTPUT, AAUDIO_PROP_JACK_PLUGGED, 0), NULL, 0, &plugged, sizeof(plugged))) {
+        dev_err(sdev->a->dev, "Failed to get jack enable status\n");
+        return;
+    }
+    dev_dbg(sdev->a->dev, "Jack is now %s\n", plugged ? "plugged" : "unplugged");
+    snd_jack_report(sdev->jack, plugged ? sdev->jack->type : 0);
+}
+
+void aaudio_handle_prop_change_work(struct work_struct *ws)
+{
+    struct aaudio_prop_change_work_struct *work = container_of(ws, struct aaudio_prop_change_work_struct, ws);
+    struct aaudio_subdevice *sdev;
+
+    sdev = aaudio_find_dev_by_dev_id(work->a, work->dev);
+    if (!sdev) {
+        dev_err(work->a->dev, "Property notification change: device not found\n");
+        goto done;
+    }
+    dev_dbg(work->a->dev, "Property changed for device: %s\n", sdev->uid);
+
+    if (work->prop.scope == AAUDIO_PROP_SCOPE_OUTPUT && work->prop.selector == AAUDIO_PROP_JACK_PLUGGED) {
+        aaudio_handle_jack_connection_change(sdev);
+    }
+
+done:
+    kfree(work);
+}
+
+void aaudio_handle_prop_change(struct aaudio_device *a, struct aaudio_msg *msg)
+{
+    /* NOTE: This is a scheduled work because this callback will generally need to query device information and this
+     * is not possible when we are in the reply parsing code's context. */
+    struct aaudio_prop_change_work_struct *work;
+    work = kmalloc(sizeof(struct aaudio_prop_change_work_struct), GFP_KERNEL);
+    work->a = a;
+    INIT_WORK(&work->ws, aaudio_handle_prop_change_work);
+    aaudio_msg_read_property_changed(msg, &work->dev, &work->obj, &work->prop);
+    schedule_work(&work->ws);
 }
 
 #define aaudio_send_cmd_response(a, sctx, msg, fn, ...) \
@@ -553,6 +677,15 @@ void aaudio_module_exit(void)
     class_destroy(aaudio_class);
     unregister_chrdev_region(aaudio_chrdev, 1);
 }
+
+struct aaudio_alsa_pcm_id_mapping aaudio_alsa_id_mappings[] = {
+        {"Speaker", 0},
+        {"Digital Mic", 1},
+        {"Codec Output", 2},
+        {"Codec Input", 3},
+        {"Bridge Loopback", 4},
+        {}
+};
 
 module_param_named(index, aaudio_alsa_index, int, 0444);
 MODULE_PARM_DESC(index, "Index value for Apple Internal Audio soundcard.");

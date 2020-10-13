@@ -2,6 +2,7 @@
 #define AAUDIO_H
 
 #include <linux/types.h>
+#include <sound/pcm.h>
 #include "../pci.h"
 #include "protocol_bce.h"
 #include "description.h"
@@ -13,9 +14,12 @@
 #define AAUDIO_DEIVCE_MAX_OUTPUT_STREAMS 1
 #define AAUDIO_DEIVCE_MAX_BUFFER_COUNT 1
 
+#define AAUDIO_BUFFER_ID_NONE 0xffu
+
 struct snd_card;
 struct snd_pcm;
 struct snd_pcm_hardware;
+struct snd_jack;
 
 struct __attribute__((packed)) __attribute__((aligned(4))) aaudio_buffer_struct_buffer {
     size_t address;
@@ -58,11 +62,11 @@ struct aaudio_stream {
     struct snd_pcm_hardware *alsa_hw_desc;
     u32 latency;
 
-    struct spinlock start_io_sl;
-    struct completion start_io_compl;
-    bool needs_start_io_compl;
+    bool waiting_for_first_ts;
 
     ktime_t remote_timestamp;
+    snd_pcm_sframes_t frame_min;
+    int started;
 };
 struct aaudio_subdevice {
     struct aaudio_device *a;
@@ -78,6 +82,11 @@ struct aaudio_subdevice {
     struct aaudio_stream out_streams[AAUDIO_DEIVCE_MAX_OUTPUT_STREAMS];
     bool is_pcm;
     struct snd_pcm *pcm;
+    struct snd_jack *jack;
+};
+struct aaudio_alsa_pcm_id_mapping {
+    const char *name;
+    int alsa_id;
 };
 
 struct aaudio_device {
@@ -108,5 +117,7 @@ void aaudio_handle_command(struct aaudio_device *a, struct aaudio_msg *msg);
 
 int aaudio_module_init(void);
 void aaudio_module_exit(void);
+
+extern struct aaudio_alsa_pcm_id_mapping aaudio_alsa_id_mappings[];
 
 #endif //AAUDIO_H

@@ -46,7 +46,6 @@ int bce_vhci_create(struct bce_device *dev, struct bce_vhci *vhci)
         goto fail_hcd;
     }
     vhci->hcd->self.sysdev = &dev->pci->dev;
-    vhci->hcd->self.uses_dma = 1;
     *((struct bce_vhci **) vhci->hcd->hcd_priv) = vhci;
     vhci->hcd->speed = HCD_USB2;
 
@@ -237,6 +236,12 @@ static int bce_vhci_enable_device(struct usb_hcd *hcd, struct usb_device *udev)
     return 0;
 }
 
+static int bce_vhci_address_device(struct usb_hcd *hcd, struct usb_device *udev)
+{
+    /* This is the same as enable_device, but instead in the old scheme */
+    return bce_vhci_enable_device(hcd, udev);
+}
+
 static void bce_vhci_free_device(struct usb_hcd *hcd, struct usb_device *udev)
 {
     struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
@@ -250,7 +255,7 @@ static void bce_vhci_free_device(struct usb_hcd *hcd, struct usb_device *udev)
     dev = vhci->devices[devid];
     for (i = 0; i < 32; i++) {
         if (dev->tq_mask & BIT(i)) {
-            bce_vhci_transfer_queue_pause(&dev->tq[i]);
+            bce_vhci_transfer_queue_pause(&dev->tq[i], BCE_VHCI_PAUSE_SHUTDOWN);
             bce_vhci_cmd_endpoint_destroy(&vhci->cq, devid, (u8) i);
             bce_vhci_destroy_transfer_queue(vhci, &dev->tq[i]);
         }
@@ -276,7 +281,7 @@ static int bce_vhci_reset_device(struct bce_vhci *vhci, int index, u16 timeout)
 
         for (i = 0; i < 32; i++) {
             if (dev->tq_mask & BIT(i)) {
-                bce_vhci_transfer_queue_pause(&dev->tq[i]);
+                bce_vhci_transfer_queue_pause(&dev->tq[i], BCE_VHCI_PAUSE_SHUTDOWN);
                 bce_vhci_cmd_endpoint_destroy(&vhci->cq, devid, (u8) i);
                 bce_vhci_destroy_transfer_queue(vhci, &dev->tq[i]);
             }
@@ -307,11 +312,6 @@ static int bce_vhci_reset_device(struct bce_vhci *vhci, int index, u16 timeout)
     return status;
 }
 
-static int bce_vhci_address_device(struct usb_hcd *hcd, struct usb_device *udev)
-{
-    return 0;
-}
-
 static int bce_vhci_check_bandwidth(struct usb_hcd *hcd, struct usb_device *udev)
 {
     return 0;
@@ -336,7 +336,8 @@ static int bce_vhci_bus_suspend(struct usb_hcd *hcd)
         for (j = 0; j < 32; j++) {
             if (!(vhci->devices[vhci->port_to_device[i]]->tq_mask & BIT(j)))
                 continue;
-            bce_vhci_transfer_queue_pause(&vhci->devices[vhci->port_to_device[i]]->tq[j]);
+            bce_vhci_transfer_queue_pause(&vhci->devices[vhci->port_to_device[i]]->tq[j],
+                    BCE_VHCI_PAUSE_SUSPEND);
         }
     }
 
@@ -389,7 +390,8 @@ static int bce_vhci_bus_resume(struct usb_hcd *hcd)
         for (j = 0; j < 32; j++) {
             if (!(vhci->devices[vhci->port_to_device[i]]->tq_mask & BIT(j)))
                 continue;
-            bce_vhci_transfer_queue_resume(&vhci->devices[vhci->port_to_device[i]]->tq[j]);
+            bce_vhci_transfer_queue_resume(&vhci->devices[vhci->port_to_device[i]]->tq[j],
+                    BCE_VHCI_PAUSE_SUSPEND);
         }
     }
 
@@ -569,12 +571,10 @@ static int bce_vhci_handle_firmware_event(struct bce_vhci *vhci, struct bce_vhci
 
     if (msg->cmd == BCE_VHCI_CMD_ENDPOINT_REQUEST_STATE) {
         if (msg->param2 == BCE_VHCI_ENDPOINT_ACTIVE) {
-            bce_vhci_transfer_queue_resume(tq);
-            tq->fw_paused = false;
+            bce_vhci_transfer_queue_resume(tq, BCE_VHCI_PAUSE_FIRMWARE);
             return BCE_VHCI_SUCCESS;
         } else if (msg->param2 == BCE_VHCI_ENDPOINT_PAUSED) {
-            tq->fw_paused = true;
-            bce_vhci_transfer_queue_pause(tq);
+            bce_vhci_transfer_queue_pause(tq, BCE_VHCI_PAUSE_FIRMWARE);
             return BCE_VHCI_SUCCESS;
         }
         return BCE_VHCI_BAD_ARGUMENT;
@@ -582,7 +582,6 @@ static int bce_vhci_handle_firmware_event(struct bce_vhci *vhci, struct bce_vhci
         if (msg->param2 == BCE_VHCI_ENDPOINT_STALLED) {
             tq->state = msg->param2;
             spin_lock_irqsave(&tq->urb_lock, flags);
-            tq->active = false;
             tq->stalled = true;
             spin_unlock_irqrestore(&tq->urb_lock, flags);
             return BCE_VHCI_SUCCESS;
@@ -697,7 +696,7 @@ static const struct hc_driver bce_vhci_driver = {
         .product_desc = "BCE VHCI Host Controller",
         .hcd_priv_size = sizeof(struct bce_vhci *),
 
-        .flags = HCD_USB2,
+        .flags = HCD_USB2 | HCD_DMA,
 
         .start = bce_vhci_start,
         .stop = bce_vhci_stop,

@@ -8,6 +8,7 @@ static void bce_vhci_transfer_queue_completion(struct bce_queue_sq *sq);
 static void bce_vhci_transfer_queue_giveback(struct bce_vhci_transfer_queue *q);
 static void bce_vhci_transfer_queue_remove_pending(struct bce_vhci_transfer_queue *q);
 
+static int bce_vhci_urb_init(struct bce_vhci_urb *vurb);
 static int bce_vhci_urb_update(struct bce_vhci_urb *urb, struct bce_vhci_message *msg);
 static int bce_vhci_urb_transfer_completion(struct bce_vhci_urb *urb, struct bce_sq_completion_data *c);
 
@@ -20,6 +21,7 @@ void bce_vhci_create_transfer_queue(struct bce_vhci *vhci, struct bce_vhci_trans
     INIT_LIST_HEAD(&q->evq);
     INIT_LIST_HEAD(&q->giveback_urb_list);
     spin_lock_init(&q->urb_lock);
+    mutex_init(&q->pause_lock);
     q->vhci = vhci;
     q->endp = endp;
     q->dev_addr = dev_addr;
@@ -27,6 +29,10 @@ void bce_vhci_create_transfer_queue(struct bce_vhci *vhci, struct bce_vhci_trans
     q->state = BCE_VHCI_ENDPOINT_ACTIVE;
     q->active = true;
     q->stalled = false;
+    q->max_active_requests = 1;
+    if (usb_endpoint_type(&endp->desc) == USB_ENDPOINT_XFER_BULK)
+        q->max_active_requests = BCE_VHCI_BULK_MAX_ACTIVE_URBS;
+    q->remaining_active_requests = q->max_active_requests;
     q->cq = bce_create_cq(vhci->dev, 0x100);
     INIT_WORK(&q->w_reset, bce_vhci_transfer_queue_reset_w);
     q->sq_in = NULL;
@@ -54,6 +60,11 @@ void bce_vhci_destroy_transfer_queue(struct bce_vhci *vhci, struct bce_vhci_tran
     bce_destroy_cq(vhci->dev, q->cq);
 }
 
+static inline bool bce_vhci_transfer_queue_can_init_urb(struct bce_vhci_transfer_queue *q)
+{
+    return q->remaining_active_requests > 0;
+}
+
 static void bce_vhci_transfer_queue_defer_event(struct bce_vhci_transfer_queue *q, struct bce_vhci_message *msg)
 {
     struct bce_vhci_list_message *lm;
@@ -79,7 +90,9 @@ static void bce_vhci_transfer_queue_giveback(struct bce_vhci_transfer_queue *q)
     spin_unlock_irqrestore(&q->urb_lock, flags);
 }
 
-void bce_vhci_transfer_queue_deliver_pending(struct bce_vhci_transfer_queue *q)
+static void bce_vhci_transfer_queue_init_pending_urbs(struct bce_vhci_transfer_queue *q);
+
+static void bce_vhci_transfer_queue_deliver_pending(struct bce_vhci_transfer_queue *q)
 {
     struct urb *urb;
     struct bce_vhci_list_message *lm;
@@ -93,6 +106,9 @@ void bce_vhci_transfer_queue_deliver_pending(struct bce_vhci_transfer_queue *q)
         list_del(&lm->list);
         kfree(lm);
     }
+
+    /* some of the URBs could have been completed, so initialize more URBs if possible */
+    bce_vhci_transfer_queue_init_pending_urbs(q);
 }
 
 static void bce_vhci_transfer_queue_remove_pending(struct bce_vhci_transfer_queue *q)
@@ -127,8 +143,11 @@ void bce_vhci_transfer_queue_event(struct bce_vhci_transfer_queue *q, struct bce
     }
     urb = list_first_entry(&q->endp->urb_list, struct urb, urb_list);
     turb = urb->hcpriv;
-    if (bce_vhci_urb_update(turb, msg) == -EAGAIN)
+    if (bce_vhci_urb_update(turb, msg) == -EAGAIN) {
         bce_vhci_transfer_queue_defer_event(q, msg);
+    } else {
+        bce_vhci_transfer_queue_init_pending_urbs(q);
+    }
 
 complete:
     spin_unlock_irqrestore(&q->urb_lock, flags);
@@ -162,7 +181,7 @@ static void bce_vhci_transfer_queue_completion(struct bce_queue_sq *sq)
     bce_vhci_transfer_queue_giveback(q);
 }
 
-int bce_vhci_transfer_queue_pause(struct bce_vhci_transfer_queue *q)
+int bce_vhci_transfer_queue_do_pause(struct bce_vhci_transfer_queue *q)
 {
     unsigned long flags;
     int status;
@@ -188,7 +207,7 @@ int bce_vhci_transfer_queue_pause(struct bce_vhci_transfer_queue *q)
 
 static void bce_vhci_urb_resume(struct bce_vhci_urb *urb);
 
-int bce_vhci_transfer_queue_resume(struct bce_vhci_transfer_queue *q)
+int bce_vhci_transfer_queue_do_resume(struct bce_vhci_transfer_queue *q)
 {
     unsigned long flags;
     int status;
@@ -204,11 +223,45 @@ int bce_vhci_transfer_queue_resume(struct bce_vhci_transfer_queue *q)
     q->active = true;
     list_for_each_entry_safe(urb, urbt, &q->endp->urb_list, urb_list) {
         vurb = urb->hcpriv;
-        bce_vhci_urb_resume(vurb);
+        if (vurb->state == BCE_VHCI_URB_INIT_PENDING) {
+            if (!bce_vhci_transfer_queue_can_init_urb(q))
+                break;
+            bce_vhci_urb_init(vurb);
+        } else {
+            bce_vhci_urb_resume(vurb);
+        }
     }
     bce_vhci_transfer_queue_deliver_pending(q);
     spin_unlock_irqrestore(&q->urb_lock, flags);
     return 0;
+}
+
+int bce_vhci_transfer_queue_pause(struct bce_vhci_transfer_queue *q, enum bce_vhci_pause_source src)
+{
+    int ret = 0;
+    mutex_lock(&q->pause_lock);
+    if ((q->paused_by & src) != src) {
+        if (!q->paused_by)
+            ret = bce_vhci_transfer_queue_do_pause(q);
+        if (!ret)
+            q->paused_by |= src;
+    }
+    mutex_unlock(&q->pause_lock);
+    return ret;
+}
+
+int bce_vhci_transfer_queue_resume(struct bce_vhci_transfer_queue *q, enum bce_vhci_pause_source src)
+{
+    int ret = 0;
+    mutex_lock(&q->pause_lock);
+    if (q->paused_by & src) {
+        if (!(q->paused_by & ~src))
+            ret = bce_vhci_transfer_queue_do_resume(q);
+        if (!ret)
+            q->paused_by &= ~src;
+    }
+    mutex_unlock(&q->pause_lock);
+    return ret;
 }
 
 static void bce_vhci_transfer_queue_reset_w(struct work_struct *work)
@@ -216,23 +269,27 @@ static void bce_vhci_transfer_queue_reset_w(struct work_struct *work)
     unsigned long flags;
     struct bce_vhci_transfer_queue *q = container_of(work, struct bce_vhci_transfer_queue, w_reset);
 
+    mutex_lock(&q->pause_lock);
     spin_lock_irqsave(&q->urb_lock, flags);
     if (!q->stalled) {
         spin_unlock_irqrestore(&q->urb_lock, flags);
+        mutex_unlock(&q->pause_lock);
         return;
     }
+    q->active = false;
     spin_unlock_irqrestore(&q->urb_lock, flags);
+    q->paused_by |= BCE_VHCI_PAUSE_INTERNAL_WQ;
     bce_vhci_transfer_queue_remove_pending(q);
     if (q->sq_in)
         bce_cmd_flush_memory_queue(q->vhci->dev->cmd_cmdq, (u16) q->sq_in->qid);
     if (q->sq_out)
         bce_cmd_flush_memory_queue(q->vhci->dev->cmd_cmdq, (u16) q->sq_out->qid);
     bce_vhci_cmd_endpoint_reset(&q->vhci->cq, q->dev_addr, (u8) (q->endp->desc.bEndpointAddress & 0x8F));
-    q->fw_paused = false;
     spin_lock_irqsave(&q->urb_lock, flags);
     q->stalled = false;
     spin_unlock_irqrestore(&q->urb_lock, flags);
-    bce_vhci_transfer_queue_resume(q);
+    mutex_unlock(&q->pause_lock);
+    bce_vhci_transfer_queue_resume(q, BCE_VHCI_PAUSE_INTERNAL_WQ);
 }
 
 void bce_vhci_transfer_queue_request_reset(struct bce_vhci_transfer_queue *q)
@@ -240,9 +297,21 @@ void bce_vhci_transfer_queue_request_reset(struct bce_vhci_transfer_queue *q)
     queue_work(q->vhci->tq_state_wq, &q->w_reset);
 }
 
+static void bce_vhci_transfer_queue_init_pending_urbs(struct bce_vhci_transfer_queue *q)
+{
+    struct urb *urb, *urbt;
+    struct bce_vhci_urb *vurb;
+    list_for_each_entry_safe(urb, urbt, &q->endp->urb_list, urb_list) {
+        vurb = urb->hcpriv;
+        if (!bce_vhci_transfer_queue_can_init_urb(q))
+            break;
+        if (vurb->state == BCE_VHCI_URB_INIT_PENDING)
+            bce_vhci_urb_init(vurb);
+    }
+}
 
 
-static int bce_vhci_urb_init(struct bce_vhci_urb *vurb);
+
 static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb, unsigned long *timeout);
 
 int bce_vhci_urb_create(struct bce_vhci_transfer_queue *q, struct urb *urb)
@@ -268,11 +337,14 @@ int bce_vhci_urb_create(struct bce_vhci_transfer_queue *q, struct urb *urb)
     }
 
     if (q->active) {
-        status = bce_vhci_urb_init(vurb);
+        if (bce_vhci_transfer_queue_can_init_urb(vurb->q))
+            status = bce_vhci_urb_init(vurb);
+        else
+            vurb->state = BCE_VHCI_URB_INIT_PENDING;
     } else {
         if (q->stalled)
             bce_vhci_transfer_queue_request_reset(q);
-        vurb->state = BCE_VHCI_URB_INIT_PAUSED;
+        vurb->state = BCE_VHCI_URB_INIT_PENDING;
     }
     if (status) {
         usb_hcd_unlink_urb_from_ep(q->vhci->hcd, urb);
@@ -289,12 +361,23 @@ int bce_vhci_urb_create(struct bce_vhci_transfer_queue *q, struct urb *urb)
 
 static int bce_vhci_urb_init(struct bce_vhci_urb *vurb)
 {
+    int status = 0;
+
+    if (vurb->q->remaining_active_requests == 0) {
+        pr_err("bce-vhci: cannot init request (remaining_active_requests = 0)\n");
+        return -EINVAL;
+    }
+
     if (vurb->is_control) {
         vurb->state = BCE_VHCI_URB_CONTROL_WAITING_FOR_SETUP_REQUEST;
-        return 0;
     } else {
-        return bce_vhci_urb_data_start(vurb, NULL);
+        status = bce_vhci_urb_data_start(vurb, NULL);
     }
+
+    if (!status) {
+        --vurb->q->remaining_active_requests;
+    }
+    return status;
 }
 
 static void bce_vhci_urb_complete(struct bce_vhci_urb *urb, int status)
@@ -306,27 +389,40 @@ static void bce_vhci_urb_complete(struct bce_vhci_urb *urb, int status)
     usb_hcd_unlink_urb_from_ep(vhci->hcd, real_urb);
     real_urb->hcpriv = NULL;
     real_urb->status = status;
+    if (urb->state != BCE_VHCI_URB_INIT_PENDING)
+        ++urb->q->remaining_active_requests;
     kfree(urb);
     list_add_tail(&real_urb->urb_list, &q->giveback_urb_list);
+}
+
+static int bce_vhci_urb_dequeue_unlink(struct bce_vhci_transfer_queue *q, struct urb *urb, int status)
+{
+    struct bce_vhci_urb *vurb;
+    int ret = 0;
+    if ((ret = usb_hcd_check_unlink_urb(q->vhci->hcd, urb, status)))
+        return ret;
+    usb_hcd_unlink_urb_from_ep(q->vhci->hcd, urb);
+
+    vurb = urb->hcpriv;
+    if (vurb->state != BCE_VHCI_URB_INIT_PENDING)
+        ++q->remaining_active_requests;
+    return ret;
 }
 
 static int bce_vhci_urb_remove(struct bce_vhci_transfer_queue *q, struct urb *urb, int status)
 {
     unsigned long flags;
-    int ret = 0;
+    int ret;
     struct bce_vhci_urb *vurb;
     spin_lock_irqsave(&q->urb_lock, flags);
-    if ((ret = usb_hcd_check_unlink_urb(q->vhci->hcd, urb, status))) {
-        spin_unlock_irqrestore(&q->urb_lock, flags);
-        return ret;
-    }
-    vurb = urb->hcpriv;
-    usb_hcd_unlink_urb_from_ep(q->vhci->hcd, urb);
-    bce_vhci_transfer_queue_deliver_pending(q); /* TODO: Probably not the right place? */
+    ret = bce_vhci_urb_dequeue_unlink(q, urb, status);
     spin_unlock_irqrestore(&q->urb_lock, flags);
+    if (ret)
+        return ret;
+    vurb = urb->hcpriv;
     kfree(vurb);
     usb_hcd_giveback_urb(q->vhci->hcd, urb, status);
-    return ret;
+    return 0;
 }
 
 static void bce_vhci_urb_cancel_w(struct work_struct *ws)
@@ -335,16 +431,16 @@ static void bce_vhci_urb_cancel_w(struct work_struct *ws)
             container_of(ws, struct bce_vhci_transfer_queue_urb_cancel_work, ws);
 
     pr_debug("bce-vhci: [%02x] Cancelling URB\n", w->q->endp_addr);
-    bce_vhci_transfer_queue_pause(w->q);
+    bce_vhci_transfer_queue_pause(w->q, BCE_VHCI_PAUSE_INTERNAL_WQ);
     bce_vhci_urb_remove(w->q, w->urb, w->status);
-    if (!w->q->fw_paused)
-        bce_vhci_transfer_queue_resume(w->q);
+    bce_vhci_transfer_queue_resume(w->q, BCE_VHCI_PAUSE_INTERNAL_WQ);
     kfree(w);
 }
 
 int bce_vhci_urb_request_cancel(struct bce_vhci_transfer_queue *q, struct urb *urb, int status)
 {
     struct bce_vhci_transfer_queue_urb_cancel_work *w;
+    struct bce_vhci_urb *vurb;
     unsigned long flags;
     int ret;
 
@@ -353,6 +449,16 @@ int bce_vhci_urb_request_cancel(struct bce_vhci_transfer_queue *q, struct urb *u
     if ((ret = usb_hcd_check_unlink_urb(q->vhci->hcd, urb, 0))) {
         spin_unlock_irqrestore(&q->urb_lock, flags);
         return ret;
+    }
+
+    vurb = urb->hcpriv;
+    /* If the URB wasn't posted to the device yet, we can still remove it on the host without pausing the queue. */
+    if (vurb->state == BCE_VHCI_URB_INIT_PENDING) {
+        bce_vhci_urb_dequeue_unlink(q, urb, status);
+        spin_unlock_irqrestore(&q->urb_lock, flags);
+        kfree(vurb);
+        usb_hcd_giveback_urb(q->vhci->hcd, urb, status);
+        return 0;
     }
     spin_unlock_irqrestore(&q->urb_lock, flags);
 
@@ -566,6 +672,8 @@ static int bce_vhci_urb_control_transfer_completion(struct bce_vhci_urb *urb, st
 
 static int bce_vhci_urb_update(struct bce_vhci_urb *urb, struct bce_vhci_message *msg)
 {
+    if (urb->state == BCE_VHCI_URB_INIT_PENDING)
+        return -EAGAIN;
     if (urb->is_control)
         return bce_vhci_urb_control_update(urb, msg);
     else
@@ -583,9 +691,7 @@ static int bce_vhci_urb_transfer_completion(struct bce_vhci_urb *urb, struct bce
 static void bce_vhci_urb_resume(struct bce_vhci_urb *urb)
 {
     int status = 0;
-    if (urb->state == BCE_VHCI_URB_INIT_PAUSED) {
-        bce_vhci_urb_init(urb);
-    } else if (urb->state == BCE_VHCI_URB_WAITING_FOR_COMPLETION) {
+    if (urb->state == BCE_VHCI_URB_WAITING_FOR_COMPLETION) {
         status = bce_vhci_urb_data_transfer_in(urb, NULL);
     }
     if (status)

@@ -1,6 +1,5 @@
 #include "pcm.h"
 #include "audio.h"
-#include <sound/pcm.h>
 
 static u64 aaudio_get_alsa_fmtbit(struct aaudio_apple_description *desc)
 {
@@ -93,8 +92,9 @@ int aaudio_create_hw_info(struct aaudio_apple_description *desc, struct snd_pcm_
     alsa_hw->period_bytes_max = desc->bytes_per_packet;
     alsa_hw->periods_min = (uint) (buf_size / desc->bytes_per_packet);
     alsa_hw->periods_max = (uint) (buf_size / desc->bytes_per_packet);
-    pr_debug("aaudio_create_hw_info: format = %llu, rate = %u/%u. periods = %u, period size = %lu\n",
-            alsa_hw->formats, alsa_hw->rate_min, alsa_hw->rates, alsa_hw->periods_min, alsa_hw->period_bytes_min);
+    pr_debug("aaudio_create_hw_info: format = %llu, rate = %u/%u. channels = %u, periods = %u, period size = %lu\n",
+            alsa_hw->formats, alsa_hw->rate_min, alsa_hw->rates, alsa_hw->channels_min, alsa_hw->periods_min,
+            alsa_hw->period_bytes_min);
     return 0;
 }
 
@@ -109,38 +109,15 @@ static struct aaudio_stream *aaudio_pcm_stream(struct snd_pcm_substream *substre
 
 static int aaudio_pcm_open(struct snd_pcm_substream *substream)
 {
-    struct aaudio_subdevice *sdev = snd_pcm_substream_chip(substream);
-    struct aaudio_stream *stream = aaudio_pcm_stream(substream);
-    ktime_t time_start, time_end;
     pr_info("aaudio_pcm_open\n");
-
     substream->runtime->hw = *aaudio_pcm_stream(substream)->alsa_hw_desc;
 
-    /* I'm very well aware this is not the correct place but because the start io command clears the buffer, for now
-     * the stream start has to be here... */
-    time_start = ktime_get();
-
-    spin_lock(&sdev->out_streams[0].start_io_sl);
-    reinit_completion(&stream->start_io_compl);
-    stream->needs_start_io_compl = true;
-    spin_unlock(&sdev->out_streams[0].start_io_sl);
-
-    aaudio_cmd_start_io(sdev->a, sdev->dev_id);
-    wait_for_completion_timeout(&stream->start_io_compl, 500);
-
-    stream->remote_timestamp = (u64) ktime_get_boottime();
-
-    time_end = ktime_get();
-    pr_info("aaudio: Started the audio device in %lluns\n", ktime_to_ns(time_end - time_start));
     return 0;
 }
 
 static int aaudio_pcm_close(struct snd_pcm_substream *substream)
 {
-    struct aaudio_subdevice *sdev = snd_pcm_substream_chip(substream);
     pr_info("aaudio_pcm_close\n");
-
-    aaudio_cmd_stop_io(sdev->a, sdev->dev_id);
     return 0;
 }
 
@@ -169,8 +146,42 @@ static int aaudio_pcm_hw_free(struct snd_pcm_substream *substream)
     return 0;
 }
 
+static void aaudio_pcm_start(struct snd_pcm_substream *substream)
+{
+    struct aaudio_subdevice *sdev = snd_pcm_substream_chip(substream);
+    struct aaudio_stream *stream = aaudio_pcm_stream(substream);
+    void *buf;
+    size_t s;
+    ktime_t time_start, time_end;
+    bool back_buffer;
+    time_start = ktime_get();
+
+    back_buffer = (substream->stream == SNDRV_PCM_STREAM_PLAYBACK);
+
+    if (back_buffer) {
+        s = frames_to_bytes(substream->runtime, substream->runtime->control->appl_ptr);
+        buf = kmalloc(s, GFP_KERNEL);
+        memcpy_fromio(buf, substream->runtime->dma_area, s);
+        time_end = ktime_get();
+        pr_info("aaudio: Backed up the buffer in %lluns [%li]\n", ktime_to_ns(time_end - time_start),
+                substream->runtime->control->appl_ptr);
+    }
+
+    stream->waiting_for_first_ts = true;
+    stream->frame_min = stream->latency;
+
+    aaudio_cmd_start_io(sdev->a, sdev->dev_id);
+    if (back_buffer)
+        memcpy_toio(substream->runtime->dma_area, buf, s);
+
+    time_end = ktime_get();
+    pr_info("aaudio: Started the audio device in %lluns\n", ktime_to_ns(time_end - time_start));
+}
+
 static int aaudio_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 {
+    struct aaudio_subdevice *sdev = snd_pcm_substream_chip(substream);
+    struct aaudio_stream *stream = aaudio_pcm_stream(substream);
     pr_info("aaudio_pcm_trigger %x\n", cmd);
 
     /* We only supports triggers on the #0 buffer */
@@ -178,8 +189,12 @@ static int aaudio_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
         return 0;
     switch (cmd) {
         case SNDRV_PCM_TRIGGER_START:
+            aaudio_pcm_start(substream);
+            stream->started = 1;
             break;
         case SNDRV_PCM_TRIGGER_STOP:
+            aaudio_cmd_stop_io(sdev->a, sdev->dev_id);
+            stream->started = 0;
             break;
         default:
             return -EINVAL;
@@ -189,23 +204,38 @@ static int aaudio_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 
 static snd_pcm_uframes_t aaudio_pcm_pointer(struct snd_pcm_substream *substream)
 {
-    struct aaudio_subdevice *sdev = snd_pcm_substream_chip(substream);
     struct aaudio_stream *stream = aaudio_pcm_stream(substream);
     ktime_t time_from_start;
     snd_pcm_sframes_t frames;
     snd_pcm_sframes_t buffer_time_length;
 
+    if (!stream->started || stream->waiting_for_first_ts) {
+        pr_warn("aaudio_pcm_pointer while not started\n");
+        return 0;
+    }
+
     /* Approximate the pointer based on the last received timestamp */
     time_from_start = ktime_get_boottime() - stream->remote_timestamp;
     buffer_time_length = NSEC_PER_SEC * substream->runtime->buffer_size / substream->runtime->rate;
     frames = (ktime_to_ns(time_from_start) % buffer_time_length) * substream->runtime->buffer_size / buffer_time_length;
-    frames -= stream->latency + sdev->out_latency;
+    if (ktime_to_ns(time_from_start) < buffer_time_length) {
+        if (frames < stream->frame_min)
+            frames = stream->frame_min;
+        else
+            stream->frame_min = 0;
+    } else {
+        if (ktime_to_ns(time_from_start) < 2 * buffer_time_length)
+            stream->frame_min = frames;
+        else
+            stream->frame_min = 0; /* Heavy desync */
+    }
+    frames -= stream->latency;
     if (frames < 0)
-        frames += ((-frames - 1) / buffer_time_length + 1) * buffer_time_length;
+        frames += ((-frames - 1) / substream->runtime->buffer_size + 1) * substream->runtime->buffer_size;
     return (snd_pcm_uframes_t) frames;
 }
 
-static struct snd_pcm_ops aaudio_pcm_playback_ops = {
+static struct snd_pcm_ops aaudio_pcm_ops = {
         .open =        aaudio_pcm_open,
         .close =       aaudio_pcm_close,
         .ioctl =       snd_pcm_lib_ioctl,
@@ -220,14 +250,21 @@ static struct snd_pcm_ops aaudio_pcm_playback_ops = {
 int aaudio_create_pcm(struct aaudio_subdevice *sdev)
 {
     struct snd_pcm *pcm;
+    struct aaudio_alsa_pcm_id_mapping *id_mapping;
     int err;
 
-    if (!sdev->is_pcm || sdev->out_stream_cnt == 0) {
-        /* For now we only support output devices here */
+    if (!sdev->is_pcm || (sdev->in_stream_cnt == 0 && sdev->out_stream_cnt == 0)) {
         return -EINVAL;
     }
 
-    sdev->alsa_id = sdev->a->next_alsa_id++;
+    for (id_mapping = aaudio_alsa_id_mappings; id_mapping->name; id_mapping++) {
+        if (!strcmp(sdev->uid, id_mapping->name)) {
+            sdev->alsa_id = id_mapping->alsa_id;
+            break;
+        }
+    }
+    if (!id_mapping->name)
+        sdev->alsa_id = sdev->a->next_alsa_id++;
     err = snd_pcm_new(sdev->a->card, sdev->uid, sdev->alsa_id,
             (int) sdev->out_stream_cnt, (int) sdev->in_stream_cnt, &pcm);
     if (err < 0)
@@ -236,33 +273,36 @@ int aaudio_create_pcm(struct aaudio_subdevice *sdev)
     pcm->nonatomic = 1;
     sdev->pcm = pcm;
     strcpy(pcm->name, sdev->uid);
-    snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &aaudio_pcm_playback_ops);
+    snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &aaudio_pcm_ops);
+    snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &aaudio_pcm_ops);
     return 0;
+}
+
+static void aaudio_handle_stream_timestamp(struct snd_pcm_substream *substream, ktime_t timestamp)
+{
+    unsigned long flags;
+    struct aaudio_stream *stream;
+
+    stream = aaudio_pcm_stream(substream);
+    snd_pcm_stream_lock_irqsave(substream, flags);
+    stream->remote_timestamp = timestamp;
+    if (stream->waiting_for_first_ts) {
+        stream->waiting_for_first_ts = false;
+        snd_pcm_stream_unlock_irqrestore(substream, flags);
+        return;
+    }
+    snd_pcm_stream_unlock_irqrestore(substream, flags);
+    snd_pcm_period_elapsed(substream);
 }
 
 void aaudio_handle_timestamp(struct aaudio_subdevice *sdev, ktime_t os_timestamp, u64 dev_timestamp)
 {
-    unsigned long flags;
     struct snd_pcm_substream *substream;
-    struct aaudio_stream *stream;
 
     substream = sdev->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
-    if (!substream)
-        return;
-    stream = aaudio_pcm_stream(substream);
-    spin_lock_irqsave(&stream->start_io_sl, flags);
-    if (stream->needs_start_io_compl) {
-        complete(&stream->start_io_compl);
-        stream->needs_start_io_compl = false;
-        spin_unlock(&stream->start_io_sl);
-        return;
-    }
-    spin_unlock_irqrestore(&stream->start_io_sl, flags);
-
-    snd_pcm_stream_lock_irqsave(substream, flags);
-    /* TODO: I'm using the OS timestamp here, as the device is -0.5ms behind; while the device ts is probably more
-     * correct to use it causes audio glitches. Investigate it more? */
-    stream->remote_timestamp = os_timestamp;
-    snd_pcm_stream_unlock_irqrestore(substream, flags);
-    snd_pcm_period_elapsed(substream);
+    if (substream)
+        aaudio_handle_stream_timestamp(substream, dev_timestamp);
+    substream = sdev->pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
+    if (substream)
+        aaudio_handle_stream_timestamp(substream, os_timestamp);
 }
