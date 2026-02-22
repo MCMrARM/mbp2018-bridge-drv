@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #ifndef BCE_MAILBOX_H
 #define BCE_MAILBOX_H
 

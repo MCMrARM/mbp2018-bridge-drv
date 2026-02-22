@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #include <linux/pci.h>
 #include <linux/spinlock.h>
 #include <linux/module.h>

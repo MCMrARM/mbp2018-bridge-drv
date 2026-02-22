@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #ifndef AAUDIO_DESCRIPTION_H
 #define AAUDIO_DESCRIPTION_H
 
