@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #include "pci.h"
 #include <linux/module.h>
 #include <linux/crc32.h>

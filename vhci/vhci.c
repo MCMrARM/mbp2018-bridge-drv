@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #include "vhci.h"
 #include "../pci.h"
 #include "command.h"

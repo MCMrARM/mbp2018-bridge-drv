@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #include "transfer.h"
 #include "../queue.h"
 #include "vhci.h"

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #ifndef BCE_VHCI_QUEUE_H
 #define BCE_VHCI_QUEUE_H
 

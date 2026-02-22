@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #include "queue_dma.h"
 #include <linux/vmalloc.h>
 #include <linux/mm.h>

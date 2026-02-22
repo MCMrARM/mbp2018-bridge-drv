@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #ifndef BCEDRIVER_TRANSFER_H
 #define BCEDRIVER_TRANSFER_H
 

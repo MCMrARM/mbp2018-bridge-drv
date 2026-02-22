@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
 #include "mailbox.h"
 #include <linux/atomic.h>
 #include "pci.h"
